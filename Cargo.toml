@@ -1,0 +1,28 @@
+[package]
+name = "cangjie-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Tree-sitter based syntax analysis LSP server for the Cangjie language"
+license = "MIT"
+
+[dependencies]
+tower-lsp = "0.20"
+tokio = { version = "1", features = ["full"] }
+tree-sitter = "0.25.9"
+streaming-iterator = "0.1.9"
+# Vendored from https://github.com/jstzwj/tree-sitter-cangjie @ 5d873a1e
+# (crates.io has no cangjie grammar; GitHub fetch proved unreliable here).
+tree-sitter-cangjie = { path = "vendor/tree-sitter-cangjie" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.4", features = ["util"] }
+futures = "0.3"
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

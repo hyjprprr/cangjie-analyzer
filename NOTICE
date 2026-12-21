@@ -1,0 +1,14 @@
+cangjie-analyzer
+Copyright (c) 2026 hyjprprr
+Licensed under the MIT License (see LICENSE).
+
+This project vendors the Tree-sitter Cangjie grammar:
+
+  vendor/tree-sitter-cangjie
+  Upstream: https://github.com/jstzwj/tree-sitter-cangjie
+  Commit: 5d873a1e
+  Copyright (c) 2024 XiaHan
+  Licensed under the MIT License (see vendor/tree-sitter-cangjie/LICENSE).
+
+The grammar was patched locally to accept OHOS grouped imports
+(`import pkg.path.{A, B}`); see README for details.
