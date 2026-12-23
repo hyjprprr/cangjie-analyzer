@@ -21,7 +21,7 @@ jobs:
           - { runner: windows-latest, target: aarch64-pc-windows-msvc, asset: windows-aarch64 }
           - { runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, asset: linux-x86_64 }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, asset: linux-aarch64 }
-          - { runner: macos-13, target: x86_64-apple-darwin, asset: macos-x86_64 }
+          - { runner: macos-14, target: x86_64-apple-darwin, asset: macos-x86_64 }
           - { runner: macos-14, target: aarch64-apple-darwin, asset: macos-aarch64 }
     env:
       # rust-toolchain.toml pins the local Windows GNU host toolchain; CI uses the
