@@ -198,7 +198,7 @@ fn primitive_types_orange_reference_types_blue() {
     }
     // 引用类型 → function + DEFINITION modifier（函数定义名的蓝色 #56a8f5）。
     let blue = SemanticTokenType::FUNCTION.as_str().to_string();
-    for name in ["ArrayList<String>", "MyRef"] {
+    for name in ["ArrayList", "MyRef"] {
         let (ty, def) = by_text.get(name).cloned().unwrap_or(("<none>".into(), false));
         assert_eq!(ty, blue, "{name} 应为 function token, got {ty}");
         assert!(def, "{name} 应带 DEFINITION modifier 以渲染成函数定义名的蓝色");
@@ -234,4 +234,78 @@ fn function_calls_use_function_token() {
         assert_eq!(ty, func, "{name} 函数调用应为 function token, got {ty}");
         assert!(def, "{name} 应带 DEFINITION modifier 渲染成蓝色");
     }
+}
+
+#[test]
+fn trailing_lambda_call_and_catch_type_use_function_token() {
+    use tower_lsp::lsp_types::SemanticTokenType;
+
+    let source = "func f(values: Array<Int64>): Unit {\n    let doubled = values.map { x => x * 2 }\n    try {\n        println(\"done\")\n    } catch (e: Exception) {\n    }\n}\n";
+    let doc = document(source);
+    let (highlights, outline) = queries();
+    let tokens = semantic_tokens::compute(&doc, &highlights, &outline);
+
+    let lines: Vec<&str> = source.lines().collect();
+    let mut line = 0u32;
+    let mut col = 0u32;
+    let mut by_text: std::collections::HashMap<String, (String, bool)> = std::collections::HashMap::new();
+    for t in &tokens {
+        line += t.delta_line;
+        if t.delta_line > 0 { col = 0; }
+        col += t.delta_start;
+        let text: String = lines.get(line as usize).unwrap_or(&"")
+            .chars().skip(col as usize).take(t.length as usize).collect();
+        let ty = semantic_tokens::TOKEN_TYPES[t.token_type as usize].as_str().to_string();
+        by_text.insert(text, (ty, t.token_modifiers_bitset & 1 == 1));
+    }
+
+    let func = SemanticTokenType::FUNCTION.as_str().to_string();
+    for name in ["map", "Exception"] {
+        let (ty, def) = by_text.get(name).cloned().unwrap_or(("<none>".into(), false));
+        assert_eq!(ty, func, "{name} 应为 function token, got {ty}");
+        assert!(def, "{name} 应带 DEFINITION modifier 渲染成蓝色");
+    }
+    // 接收者 values 不应被尾随 lambda 规则误标为函数调用。
+    assert!(!by_text.get("values").is_some_and(|(ty, _)| ty == &func), "values 不应变成蓝色函数调用");
+}
+
+#[test]
+fn generic_type_arguments_and_operator_body_keep_their_own_tokens() {
+    use tower_lsp::lsp_types::SemanticTokenType;
+
+    let source = "package demo\nstruct Point2D {\n    public operator func +(other: Point2D): Point2D {\n        return Point2D(this.x + other.x, this.y + other.y)\n    }\n}\nfunc f(): Unit {\n    let numbers: Array<Int64> = [1]\n    let matrix: Array<Array<Int64>> = []\n    let pair: (Int64, String) = (42, \"a\")\n}\n";
+    let doc = document(source);
+    let (highlights, outline) = queries();
+    let tokens = semantic_tokens::compute(&doc, &highlights, &outline);
+
+    let lines: Vec<&str> = source.lines().collect();
+    let mut line = 0u32;
+    let mut col = 0u32;
+    let mut spans: Vec<(u32, u32, u32, String)> = Vec::new();
+    for t in &tokens {
+        line += t.delta_line;
+        if t.delta_line > 0 { col = 0; }
+        col += t.delta_start;
+        let ty = semantic_tokens::TOKEN_TYPES[t.token_type as usize].as_str().to_string();
+        spans.push((line, col, t.length, ty));
+    }
+    let token_at = |line: usize, text: &str| -> Option<String> {
+        let col = lines[line].find(text)? as u32;
+        spans.iter().find(|(l, c, _, _)| *l == line as u32 && *c == col).map(|(_, _, _, ty)| ty.clone())
+    };
+
+    let blue = SemanticTokenType::FUNCTION.as_str().to_string();
+    let orange = SemanticTokenType::new("selfTypeKeyword").as_str().to_string();
+
+    // `+` 运算符应蓝色，且不应有覆盖整个 operator 定义的巨型 function token
+    assert_eq!(token_at(2, "+"), Some(blue.clone()), "operator + 应为 function token");
+    assert!(!spans.iter().any(|(l, _, len, ty)| *l == 2 && *len > 20 && ty == &blue), "operator 定义不应整段染色");
+    // Point2D 构造调用应蓝色，而不是被整个 operator 函数吞成白色
+    assert_eq!(token_at(3, "Point2D("), Some(blue.clone()), "Point2D(...) 应为蓝色");
+    // 泛型实参、嵌套泛型、元组内的基本类型按自身颜色（橙色），容器类型蓝色
+    assert_eq!(token_at(7, "Array<Int64>"), Some(blue), "Array 应为蓝色");
+    assert_eq!(token_at(7, "Int64>"), Some(orange.clone()), "Array<Int64> 中的 Int64 应为橙色");
+    assert_eq!(token_at(8, "Int64>>"), Some(orange.clone()), "Array<Array<Int64>> 内层 Int64 应为橙色");
+    assert_eq!(token_at(9, "Int64,"), Some(orange.clone()), "元组中的 Int64 应为橙色");
+    assert_eq!(token_at(9, "String)"), Some(orange), "元组中的 String 应为橙色");
 }

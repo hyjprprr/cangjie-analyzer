@@ -27,6 +27,11 @@
 (function_definition return_type: (user_type) @type)
 (unnamed_parameter (identifier) (user_type) @type)
 (named_parameter (identifier) (user_type) @type)
+(exception_type_pattern (user_type) @type)
+; 泛型实参、元组类型中的引用类型：基本类型已由 (builtin_types) @type.primitive 全局覆盖
+(type_arguments (user_type) @type)
+(unnamed_tuple_type (user_type) @type)
+(named_tuple_type (user_type) @type)
 (class_definition name: (identifier) @type)
 (struct_definition name: (identifier) @type)
 (interface_definition name: (identifier) @type)
@@ -34,11 +39,18 @@
 
 ; Functions and macros
 (function_definition name: (identifier) @function)
-(operator_function_definition) @function
+(operator_function_definition operator: (overloaded_operators) @function)
 (macro_definition name: (identifier) @macro)
 ; 函数调用：callee 由 compute() 从 call_suffix 的父节点解析（支持 standalone、
 ; 成员链 this.executor.execute、以及 !respIsError(...) 这类前缀包裹）
 (call_suffix) @function.call
+; 尾随 lambda 调用（values.map { x => ... }）没有 call_suffix，直接捕获被调标识符
+(postfix_expression
+  (user_type (identifier) (identifier) @function.call)
+  (trailing_lambda_expression))
+(postfix_expression
+  (identifier) @function.call
+  (trailing_lambda_expression))
 ; 注解：仓颉的 @Entry/@Component/@State 等解析为 macro_expression，
 ; 其首个子节点是注解名。标为 annotation（TYPE_CLASS → annotation class，CSS 存在），
 ; 让所有 @xxx 由 semantic 层统一着色，不再依赖 Rust Lezer 层的不一致猜测。

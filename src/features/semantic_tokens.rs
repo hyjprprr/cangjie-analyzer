@@ -55,6 +55,15 @@ fn call_callee(call_suffix: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'
     rightmost_ident(callee)
 }
 
+/// Type name of a `user_type` node: its rightmost path identifier, excluding type arguments.
+/// So `Array<Int64>` yields `Array`, letting `<Int64>` be coloured by its own type rule.
+fn user_type_name(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|n| n.kind() == "identifier")
+        .last()
+}
+
 pub const TOKEN_TYPES: &[SemanticTokenType] = &[
     SemanticTokenType::TYPE,          // 0  → type
     SemanticTokenType::FUNCTION,      // 1  → function
@@ -129,10 +138,15 @@ pub fn compute(doc: &Document, highlights: &Query, outline: &Query) -> Vec<Seman
             // 从 call_suffix 的父 postfix_expression 的第一个子节点里找出被调用的标识符：
             // 支持 foo(...)、this.executor.execute(...)、!respIsError(...) 等。
             let call_range;
-            let range = if name == "function.call" {
+            let type_range;
+            let range = if name == "function.call" && capture.node.kind() != "identifier" {
                 let Some(callee) = call_callee(capture.node) else { continue };
                 call_range = callee.byte_range();
                 call_range.clone()
+            } else if name == "type" && capture.node.kind() == "user_type" {
+                let Some(id) = user_type_name(capture.node) else { continue };
+                type_range = id.byte_range();
+                type_range.clone()
             } else {
                 capture.node.byte_range()
             };
