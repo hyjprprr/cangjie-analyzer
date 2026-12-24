@@ -123,6 +123,33 @@ impl DefinitionIndex {
     }
 }
 
+/// All `(name, declaration_kind)` pairs in a single (possibly unsaved) document.
+pub fn declarations_in(doc: &Document) -> Vec<(String, String)> {
+    let language = crate::cangjie_language();
+    let Ok(query) = Query::new(&language, DEFINITIONS) else { return Vec::new() };
+    let names = query.capture_names();
+    let (Some(name_idx), Some(def_idx)) = (
+        names.iter().position(|n| *n == "name"),
+        names.iter().position(|n| *n == "def"),
+    ) else { return Vec::new() };
+    let bytes = doc.text.as_bytes();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query, doc.tree.root_node(), bytes);
+    let mut out = Vec::new();
+    while let Some(m) = matches.next() {
+        let Some(name_node) = m.captures.iter().find(|c| c.index as usize == name_idx) else { continue };
+        let name = &doc.text[name_node.node.byte_range()];
+        let kind = m
+            .captures
+            .iter()
+            .find(|c| c.index as usize == def_idx)
+            .map(|c| c.node.kind().to_string())
+            .unwrap_or_default();
+        out.push((name.to_string(), kind));
+    }
+    out
+}
+
 /// Declaration locations for `name` in a single (possibly unsaved) document.
 pub fn locations_in(doc: &Document, name: &str) -> Vec<Location> {
     let language = crate::cangjie_language();

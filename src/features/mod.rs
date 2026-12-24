@@ -3,6 +3,7 @@ pub mod definitions;
 pub mod dependency_roots;
 pub mod diagnostics;
 pub mod folding;
+pub mod inline_completion;
 pub mod navigation;
 pub mod semantic_tokens;
 pub mod symbols;

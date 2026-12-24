@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod document;
 pub mod features;
+pub mod service;
 pub mod util;
 
 /// The tree-sitter Language for Cangjie.

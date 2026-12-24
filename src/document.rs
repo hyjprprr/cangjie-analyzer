@@ -1,7 +1,7 @@
 //! Open documents, stored with their tree-sitter syntax trees.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use tower_lsp::lsp_types::{Range, TextDocumentContentChangeEvent, Url};
 use tree_sitter::{Node, Parser, Tree};
@@ -52,9 +52,9 @@ impl Document {
 }
 
 /// Thread-safe store of open documents.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Documents {
-    inner: RwLock<HashMap<Url, Document>>,
+    inner: Arc<RwLock<HashMap<Url, Document>>>,
 }
 
 impl Documents {

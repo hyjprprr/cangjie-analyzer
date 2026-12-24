@@ -1,7 +1,7 @@
 //! LSP backend: standard lifecycle plus the syntax-analysis features.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
@@ -10,22 +10,23 @@ use tree_sitter::{Parser, Query};
 
 use crate::document::{Document, Documents};
 use crate::features::{
-    completion, definitions, dependency_roots, diagnostics, folding, navigation, semantic_tokens, symbols,
-    unused_imports, workspace_symbols,
+    completion, definitions, dependency_roots, diagnostics, folding, inline_completion, navigation, semantic_tokens,
+    symbols, unused_imports, workspace_symbols,
 };
 
 const HIGHLIGHTS: &str = include_str!("../queries/highlights.scm");
 const OUTLINE: &str = include_str!("../queries/outline.scm");
 
+#[derive(Clone)]
 pub struct Backend {
     client: Client,
     docs: Documents,
-    parser: Mutex<Parser>,
-    highlights: Query,
-    outline: Query,
+    parser: Arc<Mutex<Parser>>,
+    highlights: Arc<Query>,
+    outline: Arc<Query>,
     /// Workspace root (widened to the enclosing multi-module project) and its declaration index.
-    root: RwLock<Option<PathBuf>>,
-    index: RwLock<Option<definitions::DefinitionIndex>>,
+    root: Arc<RwLock<Option<PathBuf>>>,
+    index: Arc<RwLock<Option<definitions::DefinitionIndex>>>,
 }
 
 impl Backend {
@@ -38,11 +39,11 @@ impl Backend {
         Self {
             client,
             docs: Documents::new(),
-            parser: Mutex::new(parser),
-            highlights,
-            outline,
-            root: RwLock::new(None),
-            index: RwLock::new(None),
+            parser: Arc::new(Mutex::new(parser)),
+            highlights: Arc::new(highlights),
+            outline: Arc::new(outline),
+            root: Arc::new(RwLock::new(None)),
+            index: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -61,6 +62,35 @@ impl Backend {
         let index = definitions::DefinitionIndex::build_roots(&roots);
         *self.index.write().unwrap() = Some(index.clone());
         Some(index)
+    }
+
+    /// Handler for LSP 3.18 `textDocument/inlineCompletion`, routed by the
+    /// service wrapper in `main.rs` (tower-lsp 0.20 has no generated method).
+    pub async fn inline_completion(&self, params: serde_json::Value) -> serde_json::Value {
+        let Some(uri) = params
+            .pointer("/textDocument/uri")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Url::parse(s).ok())
+        else {
+            return serde_json::Value::Null;
+        };
+        let Some((line, character)) = params
+            .pointer("/position/line")
+            .and_then(|v| v.as_u64())
+            .zip(params.pointer("/position/character").and_then(|v| v.as_u64()))
+        else {
+            return serde_json::Value::Null;
+        };
+        let invoked = params.pointer("/context/triggerKind").and_then(|v| v.as_u64()) == Some(1);
+        let limit = if invoked { 3 } else { 1 };
+        let index = self.ensure_index();
+        let items = self
+            .docs
+            .with(&uri, |doc| {
+                inline_completion::suggest(doc, Position::new(line as u32, character as u32), index.as_ref(), limit)
+            })
+            .flatten();
+        serde_json::to_value(items.unwrap_or_default()).unwrap_or(serde_json::Value::Null)
     }
 
     async fn publish(&self, uri: Url) {

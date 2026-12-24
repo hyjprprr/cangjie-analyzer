@@ -376,3 +376,35 @@ fn inout_argument_accepts_plain_identifier_and_member_expression() {
     let doc = document(src);
     assert!(diagnostics::compute(&doc).is_empty(), "{:?}", diagnostics::compute(&doc));
 }
+
+#[test]
+fn inline_completion_suggests_function_name_suffix() {
+    use cangjie_analyzer::features::inline_completion;
+
+    let src = r#"package demo
+
+func calculateTotal(): Int64 {
+    return 0
+}
+
+func calculateAverage(): Int64 {
+    return 0
+}
+
+main(): Int64 {
+    return calcul
+}
+"#;
+    let doc = document(src);
+    let items = inline_completion::suggest(&doc, Position::new(11, 17), None, 2).expect("ghost suggestion");
+    assert_eq!(items.len(), 2);
+    // insertText replaces the whole prefix; the editor shows only the suffix as grey text.
+    assert!(items.iter().all(|i| i.insert_text.starts_with("calcul")), "{items:?}");
+    assert_eq!(items[0].insert_text, "calculateTotal");
+    assert_eq!(items[1].insert_text, "calculateAverage");
+    assert_eq!(items[0].range.start, Position::new(11, 11));
+    assert_eq!(items[0].range.end, Position::new(11, 17));
+
+    // No ghost text inside a comment, or in the middle of a word.
+    assert!(inline_completion::suggest(&doc, Position::new(11, 14), None, 1).is_none());
+}

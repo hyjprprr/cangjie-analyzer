@@ -56,6 +56,7 @@ name = "cangjie-analyzer"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "serde",
  "serde_json",
  "streaming-iterator",
  "tokio",
