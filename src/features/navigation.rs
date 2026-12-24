@@ -5,8 +5,8 @@
 //! scopes can be conflated. Documented as a known limitation.
 
 use tower_lsp::lsp_types::{
-    DocumentHighlight, DocumentHighlightKind, Hover, HoverContents, Location, MarkedString, Position,
-    SelectionRange,
+    DocumentHighlight, DocumentHighlightKind, Hover, HoverContents, Location, MarkupContent, MarkupKind,
+    Position, SelectionRange,
 };
 use tree_sitter::Node;
 
@@ -62,7 +62,7 @@ pub fn references(doc: &Document, pos: Position, index: Option<&DefinitionIndex>
 }
 
 /// `textDocument/hover`: show the declaration line of the first matching declaration
-/// (live document first, then workspace index) as a syntax-only hint.
+/// (live document first, then workspace index) plus any doc comment directly above it.
 pub fn hover(doc: &Document, pos: Position, index: Option<&DefinitionIndex>) -> Option<Hover> {
     let name = definitions::identifier_at(doc, pos)?;
     let decls = definitions::locations_in(doc, &name);
@@ -71,33 +71,98 @@ pub fn hover(doc: &Document, pos: Position, index: Option<&DefinitionIndex>) -> 
         .cloned()
         .or_else(|| index.and_then(|i| i.locations(&name, None).into_iter().next()))?;
 
-    // Find the declaration text: if it is in this document, read the line; otherwise
-    // read it from disk (declaration sites come from the index).
-    let line = target.range.start.line as usize;
-    let text = if target.uri == doc.uri {
-        doc.text.lines().nth(line).unwrap_or("").to_string()
+    // Live document first; declaration sites from the workspace index come from disk.
+    let (text, comments) = if target.uri == doc.uri {
+        let line = target.range.start.line as usize;
+        let signature = doc.text.lines().nth(line).unwrap_or("").to_string();
+        let comments = leading_comments(&doc.text, doc.tree.root_node(), target.range.start);
+        (signature, comments)
     } else {
-        target
+        let source = target
             .uri
             .to_file_path()
             .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| s.lines().nth(line).map(|l| l.to_string()))
-            .unwrap_or_default()
+            .and_then(|p| std::fs::read_to_string(p).ok())?;
+        let line = target.range.start.line as usize;
+        let signature = source.lines().nth(line).unwrap_or("").to_string();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::cangjie_language()).ok()?;
+        let tree = parser.parse(&source, None)?;
+        let comments = leading_comments(&source, tree.root_node(), target.range.start);
+        (signature, comments)
     };
     if text.trim().is_empty() {
         return None;
     }
-    let contents = HoverContents::Scalar(MarkedString::LanguageString(
-        tower_lsp::lsp_types::LanguageString {
-            language: "cangjie".into(),
-            value: text.trim().to_string(),
-        },
-    ));
+    let mut value = format!("```cangjie\n{}\n```", text.trim());
+    if !comments.is_empty() {
+        value.push_str("\n\n");
+        value.push_str(&comments.join("\n"));
+    }
     Some(Hover {
-        contents,
+        contents: HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value,
+        }),
         range: named_at(doc, pos).map(|n| doc.node_range(n)),
     })
+}
+
+/// Extracts the contiguous comment block directly above the declaration at `at`.
+fn leading_comments(text: &str, root: Node<'_>, at: Position) -> Vec<String> {
+    let point = tree_sitter::Point::new(at.line as usize, at.character as usize);
+    let Some(mut node) = root.named_descendant_for_point_range(point, point) else {
+        return Vec::new();
+    };
+    // Walk up to the declaration statement (its parent is the enclosing file/body).
+    while let Some(parent) = node.parent() {
+        if matches!(parent.kind(), "source_file" | "block" | "class_body" | "struct_body" | "interface_body" | "enum_body") {
+            break;
+        }
+        node = parent;
+    }
+    let mut blocks = Vec::new();
+    let mut bottom = node.start_position().row;
+    while let Some(prev) = node.prev_named_sibling() {
+        if !matches!(prev.kind(), "line_comment" | "delimited_comment") {
+            break;
+        }
+        // Require each comment to be directly adjacent to the next line; a blank
+        // line or code in between ends the doc block.
+        if prev.end_position().row + 1 < bottom {
+            break;
+        }
+        let raw = &text[prev.byte_range()];
+        let cleaned = clean_comment(raw, prev.kind());
+        if !cleaned.is_empty() {
+            blocks.push(cleaned);
+        }
+        bottom = prev.start_position().row;
+        node = prev;
+    }
+    blocks.reverse();
+    blocks
+}
+
+fn clean_comment(raw: &str, kind: &str) -> String {
+    if kind == "line_comment" {
+        let body = raw.trim_start().trim_start_matches('/');
+        return body.strip_prefix(' ').unwrap_or(body).to_string();
+    }
+    let body = raw
+        .strip_prefix("/*")
+        .and_then(|s| s.strip_suffix("*/"))
+        .unwrap_or(raw);
+    body.lines()
+        .map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix('*').unwrap_or(line);
+            line.strip_prefix(' ').unwrap_or(line).trim_end()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 fn named_at(doc: &Document, pos: Position) -> Option<Node<'_>> {

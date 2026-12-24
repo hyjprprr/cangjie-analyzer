@@ -309,3 +309,53 @@ fn generic_type_arguments_and_operator_body_keep_their_own_tokens() {
     assert_eq!(token_at(9, "Int64,"), Some(orange.clone()), "元组中的 Int64 应为橙色");
     assert_eq!(token_at(9, "String)"), Some(orange), "元组中的 String 应为橙色");
 }
+
+#[test]
+fn hover_shows_leading_doc_comment() {
+    use cangjie_analyzer::features::navigation;
+    use tower_lsp::lsp_types::HoverContents;
+
+    let src = r#"package demo
+
+/// Adds two numbers.
+/// Returns their sum.
+func add(a: Int64, b: Int64): Int64 {
+    return a + b
+}
+
+/* Block doc
+ * for Point
+ */
+struct Point {
+    let x: Int64 = 0
+}
+
+class Calc {
+    /// Doubles a value.
+    func double(x: Int64): Int64 {
+        return x * 2
+    }
+}
+
+main(): Int64 {
+    let p = Point()
+    let c = Calc()
+    return add(1, 2) + c.double(3)
+}
+"#;
+    let doc = document(src);
+    let hover = navigation::hover(&doc, Position::new(25, 12), None).expect("hover on add call");
+    let HoverContents::Markup(markup) = hover.contents else { panic!("expected markdown hover") };
+    assert!(markup.value.contains("func add(a: Int64, b: Int64): Int64"), "{}", markup.value);
+    assert!(markup.value.contains("Adds two numbers.\nReturns their sum."), "{}", markup.value);
+
+    let hover = navigation::hover(&doc, Position::new(23, 12), None).expect("hover on Point call");
+    let HoverContents::Markup(markup) = hover.contents else { panic!("expected markdown hover") };
+    assert!(markup.value.contains("struct Point {"), "{}", markup.value);
+    assert!(markup.value.contains("Block doc\nfor Point"), "{}", markup.value);
+
+    let hover = navigation::hover(&doc, Position::new(25, 26), None).expect("hover on double call");
+    let HoverContents::Markup(markup) = hover.contents else { panic!("expected markdown hover") };
+    assert!(markup.value.contains("func double(x: Int64): Int64"), "{}", markup.value);
+    assert!(markup.value.contains("Doubles a value."), "{}", markup.value);
+}
