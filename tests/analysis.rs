@@ -359,3 +359,20 @@ main(): Int64 {
     assert!(markup.value.contains("func double(x: Int64): Int64"), "{}", markup.value);
     assert!(markup.value.contains("Doubles a value."), "{}", markup.value);
 }
+
+#[test]
+fn inout_argument_accepts_plain_identifier_and_member_expression() {
+    let src = r#"main(): Int64 {
+    let wc = WNDCLASSEX()
+    RegisterClassExA(inout wc)
+    var msg = WinMsg()
+    GetMessageA(inout msg, CPointer<Unit>(), 0, 0)
+    TranslateMessage(inout msg)
+    DispatchMessageA(inout msg)
+    inout obj.field
+    return 0
+}
+"#;
+    let doc = document(src);
+    assert!(diagnostics::compute(&doc).is_empty(), "{:?}", diagnostics::compute(&doc));
+}

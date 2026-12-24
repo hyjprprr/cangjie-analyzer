@@ -1272,8 +1272,7 @@ module.exports = grammar({
         $.ref_transfer_expression,
       ),
 
-    ref_transfer_expression: ($) =>
-      seq('inout', optional(seq($._expression, '.', $.identifier))),
+    ref_transfer_expression: ($) => seq('inout', $._expression),
 
     // FIXME: if there are whitespaces between index_access '[' and the expression
     // the index_access will be parsed as a collection_literal
