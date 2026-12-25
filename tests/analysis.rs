@@ -408,3 +408,25 @@ main(): Int64 {
     // No ghost text inside a comment, or in the middle of a word.
     assert!(inline_completion::suggest(&doc, Position::new(11, 14), None, 1).is_none());
 }
+
+#[test]
+fn enum_pattern_qualified_case() {
+    let src = r#"enum JsonKind { JsArray | JsString }
+func f(v: JsonKind) {
+    match (v.kind()) {
+        case JsonKind.JsArray =>
+            let items = ArrayList<String>()
+            for (item in v.asArray().getItems()) {
+                match (item.kind()) {
+                    case JsonKind.JsString => items.add(item.asString().getValue())
+                    case _ => ()
+                }
+            }
+            normalizeSniffExtensions(items)
+        case JsonKind.JsString | _ => ()
+    }
+}
+"#;
+    let doc = document(src);
+    assert!(diagnostics::compute(&doc).is_empty(), "{:?}", diagnostics::compute(&doc));
+}

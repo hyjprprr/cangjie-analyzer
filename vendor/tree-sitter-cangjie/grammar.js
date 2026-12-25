@@ -171,8 +171,6 @@ module.exports = grammar({
       $.bitwise_conjunction_expression,
       $.postfix_expression,
     ],
-    [$.user_type, $.var_binding_pattern, $.enum_pattern],
-    [$.user_type, $.enum_pattern],
     [$.upper_bounds],
     [$.generic_constraints],
     [
@@ -1515,10 +1513,13 @@ module.exports = grammar({
     type_pattern: ($) =>
       seq(choice('_', $.identifier), optional(seq(':', $._type))),
 
+    // A qualified case such as `JsonKind.JsArray` must split the dotted chain into
+    // type path + case name. Using `user_type` here makes it swallow the entire chain,
+    // leaving no identifier for the case and producing a whole-file ERROR node.
     enum_pattern: ($) =>
       prec.left(
         seq(
-          optional(seq($.user_type, '.')),
+          repeat(seq($.identifier, optional($.type_arguments), '.')),
           $.identifier,
           optional($.enum_pattern_parameters),
           optional(
@@ -1526,7 +1527,7 @@ module.exports = grammar({
               '|',
               optional(
                 seq(
-                  optional(seq($.user_type, '.')),
+                  repeat(seq($.identifier, optional($.type_arguments), '.')),
                   $.identifier,
                   optional($.enum_pattern_parameters),
                 ),
