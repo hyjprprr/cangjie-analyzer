@@ -1,6 +1,7 @@
 //! LSP backend: standard lifecycle plus the syntax-analysis features.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tower_lsp::jsonrpc::Result;
@@ -10,12 +11,18 @@ use tree_sitter::{Parser, Query};
 
 use crate::document::{Document, Documents};
 use crate::features::{
-    completion, definitions, dependency_roots, diagnostics, folding, inline_completion, navigation, semantic_tokens,
-    symbols, unused_imports, workspace_symbols,
+    code_actions, completion, definitions, dependency_roots, diagnostics, folding, formatting, inlay_hints,
+    inline_completion, navigation, rename, semantic_tokens, symbols, unused_imports, workspace_symbols,
 };
 
 const HIGHLIGHTS: &str = include_str!("../queries/highlights.scm");
 const OUTLINE: &str = include_str!("../queries/outline.scm");
+
+struct IndexState {
+    index: definitions::DefinitionIndex,
+    /// Whether the workspace roots have been scanned (as opposed to live docs only).
+    roots_built: bool,
+}
 
 #[derive(Clone)]
 pub struct Backend {
@@ -26,7 +33,11 @@ pub struct Backend {
     outline: Arc<Query>,
     /// Workspace root (widened to the enclosing multi-module project) and its declaration index.
     root: Arc<RwLock<Option<PathBuf>>>,
-    index: Arc<RwLock<Option<definitions::DefinitionIndex>>>,
+    index: Arc<RwLock<IndexState>>,
+    /// The client supports dynamic `workspace/didChangeWatchedFiles` registration.
+    watch_files: Arc<AtomicBool>,
+    /// Optional Cangjie SDK formatter; absent means formatting is not advertised.
+    cjfmt: Arc<Option<PathBuf>>,
 }
 
 impl Backend {
@@ -43,25 +54,52 @@ impl Backend {
             highlights: Arc::new(highlights),
             outline: Arc::new(outline),
             root: Arc::new(RwLock::new(None)),
-            index: Arc::new(RwLock::new(None)),
+            index: Arc::new(RwLock::new(IndexState {
+                index: definitions::DefinitionIndex::default(),
+                roots_built: false,
+            })),
+            watch_files: Arc::new(AtomicBool::new(false)),
+            cjfmt: Arc::new(formatting::find_cjfmt()),
         }
     }
 
     /// Build the declaration index on first use, widening to the enclosing project.
+    /// Live (possibly unsaved) open documents are overlaid on top of disk contents.
     fn ensure_index(&self) -> Option<definitions::DefinitionIndex> {
-        if let Some(index) = self.index.read().unwrap().as_ref() {
-            return Some(index.clone());
+        if self.index.read().unwrap().roots_built {
+            return Some(self.index.read().unwrap().index.clone());
         }
-        let root = self.root.read().unwrap().clone()?;
-        let widened = definitions::widen_root(&root);
-        // Project tree (path deps included) + cached git/registry deps outside it.
-        let extra = dependency_roots::extra_roots(&widened);
-        let mut roots = Vec::with_capacity(1 + extra.len());
-        roots.push(widened);
-        roots.extend(extra);
-        let index = definitions::DefinitionIndex::build_roots(&roots);
-        *self.index.write().unwrap() = Some(index.clone());
-        Some(index)
+        let mut guard = self.index.write().unwrap();
+        if guard.roots_built {
+            return Some(guard.index.clone());
+        }
+        if let Some(root) = self.root.read().unwrap().clone() {
+            let widened = definitions::widen_root(&root);
+            // Project tree (path deps included) + cached git/registry deps outside it.
+            let extra = dependency_roots::extra_roots(&widened);
+            let mut roots = Vec::with_capacity(1 + extra.len());
+            roots.push(widened);
+            roots.extend(extra);
+            let mut parser = self.parser.lock().unwrap();
+            guard.index = definitions::DefinitionIndex::build_roots(&roots, &mut parser);
+            for (uri, text) in self.docs.all_texts() {
+                guard.index.insert_file(uri, &text, &mut parser);
+            }
+            guard.roots_built = true;
+        }
+        Some(guard.index.clone())
+    }
+
+    /// Replace one file's declarations with its current live buffer (or drop it if closed).
+    fn update_index_from_doc(&self, uri: &Url) {
+        self.ensure_index();
+        let mut guard = self.index.write().unwrap();
+        let mut parser = self.parser.lock().unwrap();
+        if let Some(text) = self.docs.with(uri, |doc| doc.text.clone()) {
+            guard.index.insert_file(uri.clone(), &text, &mut parser);
+        } else {
+            guard.index.remove_file(uri);
+        }
     }
 
     /// Handler for LSP 3.18 `textDocument/inlineCompletion`, routed by the
@@ -123,6 +161,16 @@ impl LanguageServer for Backend {
                     .and_then(|f| f.uri.to_file_path().ok())
             });
         *self.root.write().unwrap() = root;
+        self.watch_files.store(
+            params
+                .capabilities
+                .workspace
+                .as_ref()
+                .and_then(|w| w.did_change_watched_files.as_ref())
+                .and_then(|d| d.dynamic_registration)
+                .unwrap_or(false),
+            Ordering::Relaxed,
+        );
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
@@ -150,6 +198,17 @@ impl LanguageServer for Backend {
                     },
                 )),
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
+                inlay_hint_provider: Some(OneOf::Left(true)),
+                document_formatting_provider: self.cjfmt.as_deref().map(|_| OneOf::Left(true)),
+                document_range_formatting_provider: self.cjfmt.as_deref().map(|_| OneOf::Left(true)),
+                code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
+                    code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
+                    ..Default::default()
+                })),
+                rename_provider: Some(OneOf::Right(RenameOptions {
+                    prepare_provider: Some(true),
+                    work_done_progress_options: Default::default(),
+                })),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -161,6 +220,32 @@ impl LanguageServer for Backend {
 
     async fn initialized(&self, _params: InitializedParams) {
         self.client.log_message(MessageType::INFO, "cangjie-analyzer initialized").await;
+        if !self.watch_files.load(Ordering::Relaxed) {
+            return;
+        }
+        // Keep the declaration index in sync with files created/edited/deleted outside the editor
+        // and with cjpm.toml dependency changes. Do not block `initialized` on the client reply.
+        let options = DidChangeWatchedFilesRegistrationOptions {
+            watchers: vec![
+                FileSystemWatcher {
+                    glob_pattern: GlobPattern::String("**/*.cj".into()),
+                    kind: None,
+                },
+                FileSystemWatcher {
+                    glob_pattern: GlobPattern::String("**/cjpm.toml".into()),
+                    kind: None,
+                },
+            ],
+        };
+        let registration = Registration {
+            id: "cangjie-watched-files".into(),
+            method: "workspace/didChangeWatchedFiles".into(),
+            register_options: Some(serde_json::to_value(options).unwrap()),
+        };
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            let _ = client.register_capability(vec![registration]).await;
+        });
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -172,7 +257,8 @@ impl LanguageServer for Backend {
         let uri = doc_params.uri;
         let doc = Document::new(uri.clone(), doc_params.version, doc_params.text, &mut self.parser.lock().unwrap());
         self.docs.insert(doc);
-        self.publish(uri).await;
+        self.publish(uri.clone()).await;
+        self.update_index_from_doc(&uri);
     }
 
     async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
@@ -187,14 +273,67 @@ impl LanguageServer for Backend {
                 doc.version = version;
             });
         }
-        self.publish(uri).await;
+        self.publish(uri.clone()).await;
+        self.update_index_from_doc(&uri);
     }
 
-    async fn did_close(&self, _params: DidCloseTextDocumentParams) {
-        // Keep the document and, above all, its last published diagnostics. The IDE draws the
-        // project-tree error wavy line from the last publishDiagnostics; clearing them here would
-        // hide the error for a file that is still unfixed. A later did_open re-parses the (possibly
-        // fixed) file and publishes again, so fixing the file still clears the error.
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        let uri = params.text_document.uri;
+        if let Some(text) = params.text {
+            self.docs.with_mut(&uri, |doc| {
+                doc.text = text;
+                doc.starts = crate::util::line_starts(&doc.text);
+                doc.tree = self.parser.lock().unwrap().parse(&doc.text, None).expect("tree-sitter parse must succeed");
+            });
+        }
+        self.update_index_from_doc(&uri);
+    }
+
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        // Reload the on-disk version so unsaved edits do not leak into navigation after close,
+        // while still publishing diagnostics (the IDE draws project-tree errors from the last
+        // publishDiagnostics; clearing them here would hide an unfixed error).
+        let uri = params.text_document.uri;
+        if let Ok(path) = uri.to_file_path() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let doc = Document::new(uri.clone(), 0, text, &mut self.parser.lock().unwrap());
+                self.docs.insert(doc);
+                self.publish(uri.clone()).await;
+            }
+        }
+        self.update_index_from_doc(&uri);
+    }
+
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        let mut rebuild_roots = false;
+        for event in params.changes {
+            let Ok(path) = event.uri.to_file_path() else { continue };
+            if path.file_name().and_then(|n| n.to_str()) == Some("cjpm.toml") {
+                rebuild_roots = true;
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("cj") {
+                continue;
+            }
+            if event.typ == FileChangeType::DELETED {
+                self.index.write().unwrap().index.remove_file(&event.uri);
+                continue;
+            }
+            // Open documents take precedence over disk contents.
+            let text = self
+                .docs
+                .with(&event.uri, |d| d.text.clone())
+                .or_else(|| std::fs::read_to_string(&path).ok());
+            if let Some(text) = text {
+                let mut guard = self.index.write().unwrap();
+                let mut parser = self.parser.lock().unwrap();
+                guard.index.insert_file(event.uri.clone(), &text, &mut parser);
+            }
+        }
+        if rebuild_roots {
+            self.index.write().unwrap().roots_built = false;
+            self.ensure_index();
+        }
     }
 
     async fn goto_definition(&self, params: GotoDefinitionParams) -> Result<Option<GotoDefinitionResponse>> {
@@ -290,5 +429,54 @@ impl LanguageServer for Backend {
 
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
         Ok(self.docs.with(&params.text_document.uri, folding::compute))
+    }
+
+    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
+        let Some(cjfmt) = self.cjfmt.as_deref() else { return Ok(None) };
+        Ok(self.docs.with(&params.text_document.uri, |doc| formatting::format_document(doc, cjfmt, None)).flatten())
+    }
+
+    async fn range_formatting(&self, params: DocumentRangeFormattingParams) -> Result<Option<Vec<TextEdit>>> {
+        let Some(cjfmt) = self.cjfmt.as_deref() else { return Ok(None) };
+        let Some(lines) = formatting::selection_lines(params.range) else { return Ok(None) };
+        Ok(self
+            .docs
+            .with(&params.text_document.uri, |doc| formatting::format_document(doc, cjfmt, Some(lines)))
+            .flatten())
+    }
+
+    async fn prepare_rename(&self, params: TextDocumentPositionParams) -> Result<Option<PrepareRenameResponse>> {
+        Ok(self
+            .docs
+            .with(&params.text_document.uri, |doc| rename::prepare(doc, params.position))
+            .flatten()
+            .map(|p| PrepareRenameResponse::RangeWithPlaceholder {
+                range: p.range,
+                placeholder: p.placeholder,
+            }))
+    }
+
+    async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+        Ok(self
+            .docs
+            .with(&params.text_document_position.text_document.uri, |doc| {
+                rename::rename(doc, params.text_document_position.position, &params.new_name)
+            })
+            .flatten())
+    }
+
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let actions = self
+            .docs
+            .with(&params.text_document.uri, |doc| code_actions::compute(doc, &params))
+            .unwrap_or_default();
+        Ok(Some(actions.into_iter().map(CodeActionOrCommand::CodeAction).collect()))
+    }
+
+    async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+        let index = self.ensure_index();
+        Ok(self
+            .docs
+            .with(&params.text_document.uri, |doc| inlay_hints::compute(doc, Some(params.range), index.as_ref())))
     }
 }

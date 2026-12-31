@@ -64,8 +64,16 @@ async fn declares_all_tier1_capabilities() {
         "definitionProvider", "documentSymbolProvider", "workspaceSymbolProvider",
         "documentHighlightProvider", "referencesProvider", "selectionRangeProvider",
         "hoverProvider", "completionProvider", "inlineCompletionProvider", "semanticTokensProvider", "foldingRangeProvider",
+        "renameProvider", "codeActionProvider", "inlayHintProvider",
     ] {
         assert!(!caps[key].is_null(), "capability {key} must be declared: {caps}");
+    }
+    assert_eq!(caps["renameProvider"]["prepareProvider"], json!(true));
+    if cangjie_analyzer::features::formatting::find_cjfmt().is_some() {
+        assert_eq!(caps["documentFormattingProvider"], json!(true));
+        assert_eq!(caps["documentRangeFormattingProvider"], json!(true));
+    } else {
+        assert!(caps["documentFormattingProvider"].is_null());
     }
     let _ = fs::remove_dir_all(&dir);
 }

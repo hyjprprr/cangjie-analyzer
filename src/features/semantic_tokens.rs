@@ -40,7 +40,7 @@ fn is_primitive_type(text: &[u8]) -> bool {
 /// first named child of the parent `postfix_expression`; descend into its last named
 /// child (skipping member chains, prefix operators, type arguments) until an identifier
 /// is reached. E.g. `foo()`, `this.executor.execute()`, `!respIsError()`.
-fn call_callee(call_suffix: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+pub(crate) fn call_callee(call_suffix: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
     fn rightmost_ident(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
         if node.kind() == "identifier" {
             return Some(node);

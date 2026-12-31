@@ -28,79 +28,96 @@ pub struct Definition {
 #[derive(Clone, Debug, Default)]
 pub struct DefinitionIndex {
     by_name: HashMap<String, Vec<Definition>>,
+    /// Declarations owned by each file, so edits/deletes can replace them incrementally.
+    by_uri: HashMap<Url, Vec<(String, Range)>>,
+    /// Function name -> (file -> positional/named parameter names), for inlay parameter hints.
+    signatures: HashMap<String, HashMap<Url, Vec<String>>>,
+    /// Function name -> (file -> declared return type), for inlay type hints.
+    return_types: HashMap<String, HashMap<Url, String>>,
 }
 
 impl DefinitionIndex {
     /// Build the index by parsing every `.cj` file under each root.
-    pub fn build(root: &Path) -> Self {
-        Self::build_roots(&[root.to_path_buf()])
+    pub fn build(root: &Path, parser: &mut Parser) -> Self {
+        Self::build_roots(&[root.to_path_buf()], parser)
     }
 
     /// Build the index across multiple source roots (project + dependency caches).
-    pub fn build_roots(roots: &[PathBuf]) -> Self {
-        let language = crate::cangjie_language();
-        let query = Query::new(&language, DEFINITIONS).expect("invalid definitions.scm");
-        let names = query.capture_names();
-        let (name_idx, def_idx) = (
-            names.iter().position(|n| *n == "name"),
-            names.iter().position(|n| *n == "def"),
-        );
-        let mut parser = Parser::new();
-        parser.set_language(&language).expect("load cangjie grammar");
-        let mut cursor = QueryCursor::new();
+    pub fn build_roots(roots: &[PathBuf], parser: &mut Parser) -> Self {
         let mut index = DefinitionIndex::default();
-        // Dedup identical (name, uri, range) declarations across overlapping roots.
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-
+        // Dedup files across overlapping roots.
+        let mut seen: std::collections::HashSet<Url> = std::collections::HashSet::new();
         for root in roots {
             for path in cangjie_files(root) {
                 let Ok(text) = fs::read_to_string(&path) else { continue };
-                let Some(tree) = parser.parse(&text, None) else { continue };
                 let Ok(uri) = Url::from_file_path(&path) else { continue };
-                let starts = crate::util::line_starts(&text);
-
-                let mut matches = cursor.matches(&query, tree.root_node(), text.as_bytes());
-                while let Some(m) = matches.next() {
-                    let (Some(name_idx), Some(def_idx)) = (name_idx, def_idx) else { break };
-                    let name_node = match m.captures.iter().find(|c| c.index as usize == name_idx) {
-                        Some(c) => c.node,
-                        None => continue,
-                    };
-                    let name = &text[name_node.byte_range()];
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let kind = m
-                        .captures
-                        .iter()
-                        .find(|c| c.index as usize == def_idx)
-                        .map(|c| c.node.kind().to_string())
-                        .unwrap_or_default();
-                    let range = Range::new(
-                        crate::util::point_to_position(&text, name_node.start_position(), &starts),
-                        crate::util::point_to_position(&text, name_node.end_position(), &starts),
-                    );
-                    let key = format!(
-                        "{}|{}|{}:{}-{}:{}",
-                        name,
-                        uri,
-                        range.start.line,
-                        range.start.character,
-                        range.end.line,
-                        range.end.character
-                    );
-                    if !seen.insert(key) {
-                        continue;
-                    }
-                    index.by_name.entry(name.to_string()).or_default().push(Definition {
-                        uri: uri.clone(),
-                        range,
-                        kind,
-                    });
+                if !seen.insert(uri.clone()) {
+                    continue;
                 }
+                index.insert_file(uri, &text, parser);
             }
         }
         index
+    }
+
+    /// Replace all declarations contributed by `uri` with those parsed from `text`.
+    pub fn insert_file(&mut self, uri: Url, text: &str, parser: &mut Parser) {
+        self.remove_file(&uri);
+        let Some(tree) = parser.parse(text, None) else { return };
+        let mut entries = Vec::new();
+        for (name, range, kind) in declaration_matches(text, &tree) {
+            self.by_name.entry(name.clone()).or_default().push(Definition {
+                uri: uri.clone(),
+                range,
+                kind,
+            });
+            entries.push((name, range));
+        }
+        self.by_uri.insert(uri.clone(), entries);
+        for (name, params, ret) in function_info(text, &tree) {
+            self.signatures.entry(name.clone()).or_default().insert(uri.clone(), params);
+            if let Some(ret) = ret {
+                self.return_types.entry(name).or_default().insert(uri.clone(), ret);
+            }
+        }
+    }
+
+    /// Drop all declarations contributed by `uri` (file deleted or closed).
+    pub fn remove_file(&mut self, uri: &Url) {
+        if let Some(entries) = self.by_uri.remove(uri) {
+            for (name, range) in entries {
+                if let Some(defs) = self.by_name.get_mut(&name) {
+                    defs.retain(|d| d.uri != *uri || d.range != range);
+                    if defs.is_empty() {
+                        self.by_name.remove(&name);
+                    }
+                }
+            }
+        }
+        for map in self.signatures.values_mut() {
+            map.remove(uri);
+        }
+        self.signatures.retain(|_, map| !map.is_empty());
+        for map in self.return_types.values_mut() {
+            map.remove(uri);
+        }
+        self.return_types.retain(|_, map| !map.is_empty());
+    }
+
+    /// Parameter-name lists for declarations of `name`, one per file.
+    pub fn parameter_names(&self, name: &str) -> Vec<&[String]> {
+        self.signatures
+            .get(name)
+            .map(|m| m.values().map(Vec::as_slice).collect())
+            .unwrap_or_default()
+    }
+
+    /// Declared return type of `name`, only when all declarations agree.
+    pub fn return_type(&self, name: &str) -> Option<&str> {
+        let map = self.return_types.get(name)?;
+        let mut types = map.values().map(String::as_str);
+        let first = types.next()?;
+        types.all(|t| t == first).then_some(first)
     }
 
     /// Locations for `name`, optionally preferring declarations in `prefer_uri`.
@@ -123,8 +140,8 @@ impl DefinitionIndex {
     }
 }
 
-/// All `(name, declaration_kind)` pairs in a single (possibly unsaved) document.
-pub fn declarations_in(doc: &Document) -> Vec<(String, String)> {
+/// `(name, range, declaration_kind)` for every declaration in a parsed document.
+fn declaration_matches(text: &str, tree: &tree_sitter::Tree) -> Vec<(String, Range, String)> {
     let language = crate::cangjie_language();
     let Ok(query) = Query::new(&language, DEFINITIONS) else { return Vec::new() };
     let names = query.capture_names();
@@ -132,49 +149,89 @@ pub fn declarations_in(doc: &Document) -> Vec<(String, String)> {
         names.iter().position(|n| *n == "name"),
         names.iter().position(|n| *n == "def"),
     ) else { return Vec::new() };
-    let bytes = doc.text.as_bytes();
+    let starts = crate::util::line_starts(text);
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, doc.tree.root_node(), bytes);
+    let mut matches = cursor.matches(&query, tree.root_node(), text.as_bytes());
     let mut out = Vec::new();
     while let Some(m) = matches.next() {
-        let Some(name_node) = m.captures.iter().find(|c| c.index as usize == name_idx) else { continue };
-        let name = &doc.text[name_node.node.byte_range()];
+        let Some(name_node) = m.captures.iter().find(|c| c.index as usize == name_idx).map(|c| c.node) else {
+            continue;
+        };
+        let name = &text[name_node.byte_range()];
+        if name.is_empty() {
+            continue;
+        }
         let kind = m
             .captures
             .iter()
             .find(|c| c.index as usize == def_idx)
             .map(|c| c.node.kind().to_string())
             .unwrap_or_default();
-        out.push((name.to_string(), kind));
+        let range = Range::new(
+            crate::util::point_to_position(&text, name_node.start_position(), &starts),
+            crate::util::point_to_position(&text, name_node.end_position(), &starts),
+        );
+        out.push((name.to_string(), range, kind));
     }
     out
 }
 
+/// `(function_name, parameter_names, return_type)` for every `function_definition` in a tree.
+fn function_info(text: &str, tree: &tree_sitter::Tree) -> Vec<(String, Vec<String>, Option<String>)> {
+    fn param_names(node: tree_sitter::Node, text: &str, out: &mut Vec<String>) {
+        if matches!(node.kind(), "unnamed_parameter" | "named_parameter" | "default_parameter") {
+            if let Some(ident) = node
+                .children(&mut node.walk())
+                .find(|c| c.kind() == "identifier")
+            {
+                out.push(text[ident.byte_range()].to_string());
+            }
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            param_names(child, text, out);
+        }
+    }
+    fn collect(node: tree_sitter::Node, text: &str, out: &mut Vec<(String, Vec<String>, Option<String>)>) {
+        if node.kind() == "function_definition" {
+            if let (Some(name), Some(params)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("parameters"),
+            ) {
+                let mut names = Vec::new();
+                param_names(params, text, &mut names);
+                let ret = node
+                    .child_by_field_name("return_type")
+                    .map(|n| text[n.byte_range()].trim().to_string());
+                out.push((text[name.byte_range()].to_string(), names, ret));
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            collect(child, text, out);
+        }
+    }
+    let mut out = Vec::new();
+    collect(tree.root_node(), text, &mut out);
+    out
+}
+
+/// All `(name, declaration_kind)` pairs in a single (possibly unsaved) document.
+pub fn declarations_in(doc: &Document) -> Vec<(String, String)> {
+    declaration_matches(&doc.text, &doc.tree)
+        .into_iter()
+        .map(|(name, _, kind)| (name, kind))
+        .collect()
+}
+
 /// Declaration locations for `name` in a single (possibly unsaved) document.
 pub fn locations_in(doc: &Document, name: &str) -> Vec<Location> {
-    let language = crate::cangjie_language();
-    let Ok(query) = Query::new(&language, DEFINITIONS) else { return Vec::new() };
-    let names = query.capture_names();
-    let (Some(name_idx), Some(def_idx)) = (
-        names.iter().position(|n| *n == "name"),
-        names.iter().position(|n| *n == "def"),
-    ) else { return Vec::new() };
-    let bytes = doc.text.as_bytes();
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&query, doc.tree.root_node(), bytes);
-    let mut out = Vec::new();
-    while let Some(m) = matches.next() {
-        let name_node = match m.captures.iter().find(|c| c.index as usize == name_idx) {
-            Some(c) => c.node,
-            None => continue,
-        };
-        if doc.text[name_node.byte_range()] != *name {
-            continue;
-        }
-        let _ = def_idx;
-        out.push(Location::new(doc.uri.clone(), doc.node_range(name_node)));
-    }
-    out
+    declaration_matches(&doc.text, &doc.tree)
+        .into_iter()
+        .filter(|(n, _, _)| n == name)
+        .map(|(_, range, _)| Location::new(doc.uri.clone(), range))
+        .collect()
 }
 
 /// The identifier under `pos` in `doc`, if the position sits on one.

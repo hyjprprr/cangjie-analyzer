@@ -89,7 +89,9 @@ async fn definition_jumps_into_cached_dependency() {
     assert_eq!(extra.len(), 1);
     let mut roots = vec![widened];
     roots.extend(extra);
-    let index = definitions::DefinitionIndex::build_roots(&roots);
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&cangjie_analyzer::cangjie_language()).unwrap();
+    let index = definitions::DefinitionIndex::build_roots(&roots, &mut parser);
     let locs = index.locations("externalFn", None);
     assert_eq!(locs.len(), 1, "expected one declaration in cache: {locs:?}");
     assert!(locs[0].uri.as_str().contains("cached_lib"));

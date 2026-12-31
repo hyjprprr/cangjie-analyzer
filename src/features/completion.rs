@@ -8,7 +8,7 @@ use crate::document::Document;
 use crate::features::definitions::DefinitionIndex;
 use crate::features::workspace_symbols::symbol_kind;
 
-const KEYWORDS: &[&str] = &[
+pub const KEYWORDS: &[&str] = &[
     "abstract", "as", "break", "case", "catch", "class", "const", "continue", "do", "else",
     "enum", "extend", "false", "finally", "for", "foreign", "func", "get", "if", "import",
     "in", "init", "inout", "interface", "internal", "is", "let", "macro", "main", "match",

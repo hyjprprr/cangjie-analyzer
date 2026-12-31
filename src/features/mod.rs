@@ -1,10 +1,14 @@
+pub mod code_actions;
 pub mod completion;
 pub mod definitions;
 pub mod dependency_roots;
 pub mod diagnostics;
 pub mod folding;
+pub mod formatting;
+pub mod inlay_hints;
 pub mod inline_completion;
 pub mod navigation;
+pub mod rename;
 pub mod semantic_tokens;
 pub mod symbols;
 pub mod unused_imports;

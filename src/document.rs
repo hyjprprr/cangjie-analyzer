@@ -83,6 +83,11 @@ impl Documents {
     {
         self.inner.write().unwrap().get_mut(uri).map(f)
     }
+
+    /// Snapshot of all open documents' texts (for overlaying unsaved edits on the index).
+    pub fn all_texts(&self) -> Vec<(Url, String)> {
+        self.inner.read().unwrap().iter().map(|(uri, doc)| (uri.clone(), doc.text.clone())).collect()
+    }
 }
 
 #[cfg(test)]
