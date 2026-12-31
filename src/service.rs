@@ -40,6 +40,19 @@ impl Service<Request> for InlineService {
 
     fn call(&mut self, req: Request) -> Self::Future {
         let (method, id, params) = req.into_parts();
+        if method == "cangjie/version" {
+            let version = serde_json::Value::String(env!("CARGO_PKG_VERSION").into());
+            return Box::pin(async move { Ok(id.map(|id| Response::from_parts(id, Ok(version)))) });
+        }
+        if method == "cangjie/stop" {
+            // Let the response flush before exiting; the updater replaces the
+            // binary as soon as the process releases its file handle.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                std::process::exit(0);
+            });
+            return Box::pin(async move { Ok(id.map(|id| Response::from_parts(id, Ok(serde_json::Value::Null)))) });
+        }
         if method == "textDocument/inlineCompletion" {
             let backend = self.backend.clone();
             return Box::pin(async move {

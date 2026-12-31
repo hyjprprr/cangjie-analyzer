@@ -189,3 +189,10 @@ async fn inline_completion_request_returns_ghost_item() {
     assert_eq!(value[0]["range"]["end"]["character"], 7);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn reports_version_for_updater() {
+    let (mut service, _socket) = InlineService::new(Backend::new);
+    let version = request(&mut service, 2, "cangjie/version", json!(null)).await;
+    assert_eq!(version, json!(env!("CARGO_PKG_VERSION")));
+}
